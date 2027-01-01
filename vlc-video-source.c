@@ -27,6 +27,8 @@
 #define S_TRACK                        "track"
 #define S_STEREO_PAIRING_MODE          "stereo_pairing_mode"
 #define S_HW_DECODE                    "hw_decode"
+#define S_DEINTERLACE                  "deinterlace"
+#define S_DEINTERLACE_MODE             "deinterlace_mode"
 #define S_SUBTITLE_ENABLE              "subtitle_enable"
 #define S_SUBTITLE_TRACK               "subtitle"
 #define S_SUBTITLE_CUSTOM_ENABLE       "sub_custom_enable"
@@ -63,6 +65,11 @@
 #define T_STEREO_PAIRING_3_4           T_("AudioTrackPairing.Track3_4")
 
 #define T_HW_DECODE                    T_("HardwareDecode")
+#define T_DEINTERLACE                  T_("Deinterlace")
+#define T_DEINTERLACE_OFF              T_("Deinterlace.Off")
+#define T_DEINTERLACE_AUTO             T_("Deinterlace.Auto")
+#define T_DEINTERLACE_ON               T_("Deinterlace.On")
+#define T_DEINTERLACE_MODE             T_("DeinterlaceMode")
 #define T_SUBTITLE_ENABLE              T_("SubtitleEnable")
 #define T_SUBTITLE_TRACK               T_("SubtitleTrack")
 #define T_SUBTITLE_CUSTOM_ENABLE       T_("SubtitleCustomEnable")
@@ -184,6 +191,8 @@ struct vlc_source {
 	bool loop;
 	bool shuffle;
 	bool hw_decode;
+	int deinterlace;
+	char *deinterlace_mode;
 	uint32_t video_frames_received;
 
 	struct {
@@ -565,14 +574,12 @@ static enum video_format convert_vlc_video_format(char *chroma, bool *full)
 	CHROMA_TEST("I420", VIDEO_FORMAT_I420);
 	CHROMA_TEST("IYUV", VIDEO_FORMAT_I420);
 	CHROMA_CONV("NV21", MAKEFORMAT('N', 'V', '1', '2'), VIDEO_FORMAT_NV12);
-	CHROMA_CONV("I422", MAKEFORMAT('N', 'V', '1', '2'), VIDEO_FORMAT_NV12);
-	CHROMA_CONV("Y42B", MAKEFORMAT('N', 'V', '1', '2'), VIDEO_FORMAT_NV12);
 	CHROMA_CONV("YV12", MAKEFORMAT('N', 'V', '1', '2'), VIDEO_FORMAT_NV12);
 	CHROMA_CONV("yv12", MAKEFORMAT('N', 'V', '1', '2'), VIDEO_FORMAT_NV12);
 
 	CHROMA_CONV_FULL("J420", MAKEFORMAT('J', '4', '2', '0'), VIDEO_FORMAT_I420);
 
-	/* 4:2:2 formats */
+	/* 4:2:2 formats (preserve vertical chroma resolution for interlaced broadcast MXF!) */
 	CHROMA_TEST("UYVY", VIDEO_FORMAT_UYVY);
 	CHROMA_TEST("UYNV", VIDEO_FORMAT_UYVY);
 	CHROMA_TEST("UYNY", VIDEO_FORMAT_UYVY);
@@ -583,6 +590,8 @@ static enum video_format convert_vlc_video_format(char *chroma, bool *full)
 	CHROMA_TEST("2vuy", VIDEO_FORMAT_UYVY);
 	CHROMA_TEST("2Vuy", VIDEO_FORMAT_UYVY);
 	CHROMA_TEST("2Vu1", VIDEO_FORMAT_UYVY);
+	CHROMA_CONV("I422", MAKEFORMAT('U', 'Y', 'V', 'Y'), VIDEO_FORMAT_UYVY);
+	CHROMA_CONV("Y42B", MAKEFORMAT('U', 'Y', 'V', 'Y'), VIDEO_FORMAT_UYVY);
 
 	CHROMA_TEST("YUY2", VIDEO_FORMAT_YUY2);
 	CHROMA_TEST("YUYV", VIDEO_FORMAT_YUY2);
@@ -797,6 +806,7 @@ static void vlcs_destroy(void *data)
 
 	free_files(&c->files);
 	bfree(c->sub_settings.font_face);
+	bfree(c->deinterlace_mode);
 	pthread_mutex_destroy(&c->mutex);
 	bfree(c);
 }
@@ -1340,9 +1350,22 @@ static void add_file(struct vlc_source *c, media_file_array_t *new_files, const 
 	if (new_media) {
 		if (c->hw_decode) {
 			libvlc_media_add_option_(new_media, ":avcodec-hw=any");
-			libvlc_media_add_option_(new_media, ":deinterlace=0");
 		} else {
 			libvlc_media_add_option_(new_media, ":avcodec-hw=none");
+		}
+
+		{
+			struct dstr di_opt = {0};
+			dstr_catf(&di_opt, ":deinterlace=%d", c->deinterlace);
+			libvlc_media_add_option_(new_media, di_opt.array);
+			dstr_free(&di_opt);
+
+			if (c->deinterlace != 0 && c->deinterlace_mode && *c->deinterlace_mode) {
+				struct dstr dm_opt = {0};
+				dstr_catf(&dm_opt, ":deinterlace-mode=%s", c->deinterlace_mode);
+				libvlc_media_add_option_(new_media, dm_opt.array);
+				dstr_free(&dm_opt);
+			}
 		}
 
 		if (is_mxf) {
@@ -1620,6 +1643,18 @@ static void vlcs_update(void *data, obs_data_t *settings)
 
 	bool hw_decode_changed = (c->hw_decode != hw_decode_val);
 	c->hw_decode = hw_decode_val;
+
+	int di_val = (int)obs_data_get_int(settings, S_DEINTERLACE);
+	const char *di_mode = obs_data_get_string(settings, S_DEINTERLACE_MODE);
+	if (!di_mode || !*di_mode)
+		di_mode = "yadif";
+	bool di_changed = (c->deinterlace != di_val) ||
+			  (!c->deinterlace_mode || strcmp(c->deinterlace_mode, di_mode) != 0);
+	c->deinterlace = di_val;
+	bfree(c->deinterlace_mode);
+	c->deinterlace_mode = bstrdup(di_mode);
+	if (di_changed)
+		hw_decode_changed = true; /* trigger clean media option reload */
 
 	/* ------------------------------------- */
 	/* Parse new list of sources from settings */
@@ -2349,6 +2384,8 @@ static void vlcs_defaults(obs_data_t *settings)
 	obs_data_set_default_bool(settings, S_LOOP, true);
 	obs_data_set_default_bool(settings, S_SHUFFLE, false);
 	obs_data_set_default_bool(settings, S_HW_DECODE, true);
+	obs_data_set_default_int(settings, S_DEINTERLACE, -1); /* Automatic */
+	obs_data_set_default_string(settings, S_DEINTERLACE_MODE, "yadif");
 	obs_data_set_default_string(settings, S_BEHAVIOR, S_BEHAVIOR_STOP_RESTART);
 	obs_data_set_default_int(settings, S_NETWORK_CACHING, 400);
 	obs_data_set_default_int(settings, S_TRACK, 1);
@@ -2534,6 +2571,22 @@ static obs_properties_t *vlcs_properties(void *data)
 	obs_properties_add_bool(ppts, S_SUBTITLE_OVERRIDE_ASS, T_SUBTITLE_OVERRIDE_ASS);
 
 	obs_properties_add_bool(ppts, S_HW_DECODE, T_HW_DECODE);
+
+	obs_property_t *p_di = obs_properties_add_list(ppts, S_DEINTERLACE, T_DEINTERLACE,
+						       OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
+	obs_property_list_add_int(p_di, T_DEINTERLACE_AUTO, -1);
+	obs_property_list_add_int(p_di, T_DEINTERLACE_ON, 1);
+	obs_property_list_add_int(p_di, T_DEINTERLACE_OFF, 0);
+
+	obs_property_t *p_dm = obs_properties_add_list(ppts, S_DEINTERLACE_MODE, T_DEINTERLACE_MODE,
+						       OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_STRING);
+	obs_property_list_add_string(p_dm, "Yadif", "yadif");
+	obs_property_list_add_string(p_dm, "Yadif 2x", "yadif2x");
+	obs_property_list_add_string(p_dm, "Blend", "blend");
+	obs_property_list_add_string(p_dm, "Bob", "bob");
+	obs_property_list_add_string(p_dm, "Linear", "linear");
+	obs_property_list_add_string(p_dm, "X", "x");
+	obs_property_list_add_string(p_dm, "Auto", "auto");
 
 	return ppts;
 }

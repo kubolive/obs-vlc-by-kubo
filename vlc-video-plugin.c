@@ -296,7 +296,6 @@ bool load_libvlc(void)
 
 	const char *argv[] = {
 		"--avcodec-hw=any",
-		"--deinterlace=0",
 		"--no-metadata-network-access",
 		"--no-video-title-show",
 		"--no-stats",

@@ -32,7 +32,8 @@ RequestExecutionLevel admin
 !insertmacro MUI_LANGUAGE "English"
 
 Section "Install"
-  ; Backup existing vlc-video.dll if present
+  ; Backup original vlc-video.dll once (do not overwrite an existing backup on upgrades)
+  IfFileExists "$INSTDIR\obs-plugins\64bit\vlc-video.dll.bak" +3 0
   IfFileExists "$INSTDIR\obs-plugins\64bit\vlc-video.dll" 0 +2
     CopyFiles /SILENT "$INSTDIR\obs-plugins\64bit\vlc-video.dll" "$INSTDIR\obs-plugins\64bit\vlc-video.dll.bak"
 

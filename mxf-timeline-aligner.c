@@ -448,6 +448,7 @@ uint32_t mxf_timeline_aligner_process(mxf_timeline_aligner_t *aligner, void *out
 		if (diff_l < 0) diff_l = -diff_l;
 		if (diff_l > (int64_t)aligner->config.discontinuity_threshold_samples) {
 			aligner->stats.resync_events++;
+			mxf_timeline_aligner_reset(aligner);
 			aligner->state = MXF_ALIGNER_STATE_RESYNC_REQUIRED;
 			return 0;
 		}
@@ -459,6 +460,7 @@ uint32_t mxf_timeline_aligner_process(mxf_timeline_aligner_t *aligner, void *out
 		if (diff_r < 0) diff_r = -diff_r;
 		if (diff_r > (int64_t)aligner->config.discontinuity_threshold_samples) {
 			aligner->stats.resync_events++;
+			mxf_timeline_aligner_reset(aligner);
 			aligner->state = MXF_ALIGNER_STATE_RESYNC_REQUIRED;
 			return 0;
 		}

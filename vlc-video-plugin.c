@@ -15,6 +15,7 @@ MODULE_EXPORT const char *obs_module_description(void)
 /* libvlc core */
 LIBVLC_NEW libvlc_new_;
 LIBVLC_RELEASE libvlc_release_;
+LIBVLC_FREE libvlc_free_;
 LIBVLC_GET_VERSION libvlc_get_version_;
 LIBVLC_CLOCK libvlc_clock_;
 LIBVLC_EVENT_ATTACH libvlc_event_attach_;
@@ -115,9 +116,21 @@ static bool load_vlc_funcs(void)
 		}                                               \
 	} while (false)
 
+#define LOAD_VLC_FUNC_OPT(func)                                         \
+	do {                                                            \
+		func##_ = os_dlsym(libvlc_module, #func);               \
+		if (!func##_) {                                         \
+			blog(LOG_INFO,                                  \
+			     "[vlc-video]: Optional VLC function %s "   \
+			     "not found, related feature disabled",     \
+			     #func);                                    \
+		}                                                       \
+	} while (false)
+
 	/* libvlc core */
 	LOAD_VLC_FUNC(libvlc_new);
 	LOAD_VLC_FUNC(libvlc_release);
+	LOAD_VLC_FUNC_OPT(libvlc_free);
 	LOAD_VLC_FUNC(libvlc_get_version);
 	LOAD_VLC_FUNC(libvlc_clock);
 	LOAD_VLC_FUNC(libvlc_event_attach);
@@ -171,26 +184,28 @@ static bool load_vlc_funcs(void)
 	LOAD_VLC_FUNC(libvlc_media_list_player_next);
 	LOAD_VLC_FUNC(libvlc_media_list_player_previous);
 
-	/* dynamic track management */
-	LOAD_VLC_FUNC(libvlc_audio_get_track_description);
-	LOAD_VLC_FUNC(libvlc_audio_set_track);
-	LOAD_VLC_FUNC(libvlc_audio_get_track);
-	LOAD_VLC_FUNC(libvlc_audio_get_track_count);
-	LOAD_VLC_FUNC(libvlc_video_get_spu_description);
-	LOAD_VLC_FUNC(libvlc_video_set_spu);
-	LOAD_VLC_FUNC(libvlc_video_get_spu);
-	LOAD_VLC_FUNC(libvlc_video_get_spu_count);
-	LOAD_VLC_FUNC(libvlc_track_description_list_release);
+	/* dynamic track management (optional for older VLC compatibility) */
+	LOAD_VLC_FUNC_OPT(libvlc_audio_get_track_description);
+	LOAD_VLC_FUNC_OPT(libvlc_audio_set_track);
+	LOAD_VLC_FUNC_OPT(libvlc_audio_get_track);
+	LOAD_VLC_FUNC_OPT(libvlc_audio_get_track_count);
+	LOAD_VLC_FUNC_OPT(libvlc_video_get_spu_description);
+	LOAD_VLC_FUNC_OPT(libvlc_video_set_spu);
+	LOAD_VLC_FUNC_OPT(libvlc_video_get_spu);
+	LOAD_VLC_FUNC_OPT(libvlc_video_get_spu_count);
+	LOAD_VLC_FUNC_OPT(libvlc_track_description_list_release);
 
-	/* media list operations */
-	LOAD_VLC_FUNC(libvlc_media_list_insert_media);
-	LOAD_VLC_FUNC(libvlc_media_list_remove_index);
-	LOAD_VLC_FUNC(libvlc_media_list_count);
-	LOAD_VLC_FUNC(libvlc_media_list_item_at_index);
-	LOAD_VLC_FUNC(libvlc_media_list_index_of_item);
+	/* media list operations (optional for older VLC compatibility) */
+	LOAD_VLC_FUNC_OPT(libvlc_media_list_insert_media);
+	LOAD_VLC_FUNC_OPT(libvlc_media_list_remove_index);
+	LOAD_VLC_FUNC_OPT(libvlc_media_list_count);
+	LOAD_VLC_FUNC_OPT(libvlc_media_list_item_at_index);
+	LOAD_VLC_FUNC_OPT(libvlc_media_list_index_of_item);
 
 	/* media MRL */
-	LOAD_VLC_FUNC(libvlc_media_get_mrl);
+	LOAD_VLC_FUNC_OPT(libvlc_media_get_mrl);
+
+#undef LOAD_VLC_FUNC_OPT
 
 #ifdef _WIN32
 	libvlc_core_module = (void *)GetModuleHandleA("libvlccore.dll");
@@ -201,6 +216,7 @@ static bool load_vlc_funcs(void)
 	if (!libvlc_core_module)
 		libvlc_core_module = os_dlopen("libvlccore.so");
 #endif
+	/* On macOS, libvlc_core_module was already opened in load_libvlc_module() */
 
 	if (libvlc_core_module) {
 		config_PutPsz_ = os_dlsym(libvlc_core_module, "config_PutPsz");
@@ -226,13 +242,20 @@ static bool load_libvlc_module(void)
 	if (status != ERROR_SUCCESS)
 		return false;
 
-	size = 1024;
+	size = (DWORD)(sizeof(path) - sizeof(L"\\libvlc.dll"));
 	status = RegQueryValueExW(key, L"InstallDir", NULL, NULL, (LPBYTE)path, &size);
 	if (status == ERROR_SUCCESS) {
-		wcscat(path, L"\\libvlc.dll");
-		os_wcs_to_utf8_ptr(path, 0, &path_utf8);
-		libvlc_module = os_dlopen(path_utf8);
-		bfree(path_utf8);
+		size_t max_chars = sizeof(path) / sizeof(path[0]);
+		path[max_chars - 1] = L'\0';
+		const wchar_t *suffix = L"\\libvlc.dll";
+		size_t cur_len = wcslen(path);
+		size_t suf_len = wcslen(suffix);
+		if (cur_len + suf_len < max_chars) {
+			wcscat(path, suffix);
+			os_wcs_to_utf8_ptr(path, 0, &path_utf8);
+			libvlc_module = os_dlopen(path_utf8);
+			bfree(path_utf8);
+		}
 	}
 
 	RegCloseKey(key);
@@ -252,6 +275,12 @@ static bool load_libvlc_module(void)
 #define LIBVLC_FILE "libvlc.so.5"
 #endif
 	libvlc_module = os_dlopen(LIBVLC_FILE);
+#ifdef __APPLE__
+	if (!libvlc_module && libvlc_core_module) {
+		os_dlclose(libvlc_core_module);
+		libvlc_core_module = NULL;
+	}
+#endif
 
 #endif
 

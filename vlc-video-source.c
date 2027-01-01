@@ -126,6 +126,7 @@ struct vlc_source;
 struct mxf_stream_ctx {
 	uint64_t magic;
 	int slot_id;
+	_Atomic(bool) is_allocated;
 	_Atomic(bool) is_active;
 	mxf_stream_role_t role;
 	int64_t first_pts;
@@ -133,7 +134,7 @@ struct mxf_stream_ctx {
 	struct vlc_source *source;
 	_Atomic(uint32_t) stream_epoch;
 	uint32_t channels;
-	uint32_t sample_rate;
+	_Atomic(uint32_t) sample_rate;
 	_Atomic(uint64_t) total_energy_accum;
 	_Atomic(uint64_t) total_samples_received;
 };
@@ -178,7 +179,7 @@ struct vlc_source {
 	pthread_mutex_t mutex;
 	media_file_array_t files;
 	enum behavior behavior;
-	enum mxf_pairing_mode pairing_mode;
+	_Atomic(int) pairing_mode;
 	struct mxf_pairing_session pairing_session;
 	bool loop;
 	bool shuffle;
@@ -247,45 +248,83 @@ static libvlc_media_t *get_media(media_file_array_t *files, const char *path)
 	return media;
 }
 
-static struct media_file_data *get_current_playing_file(struct vlc_source *c)
+static inline void vlc_free_ptr(void *ptr)
 {
-	if (!c || !c->media_player || c->files.num == 0)
-		return NULL;
+	if (!ptr)
+		return;
+	if (libvlc_free_)
+		libvlc_free_(ptr);
+}
+
+static bool get_current_playing_info(struct vlc_source *c, uint64_t *out_id, char **out_path,
+				     libvlc_media_t **out_media)
+{
+	if (out_id)
+		*out_id = 0;
+	if (out_path)
+		*out_path = NULL;
+	if (out_media)
+		*out_media = NULL;
+
+	if (!c || !c->media_player)
+		return false;
 
 	libvlc_state_t state = libvlc_media_player_get_state_(c->media_player);
 	if (state != libvlc_Playing && state != libvlc_Paused &&
 	    state != libvlc_Buffering && state != libvlc_Opening)
-		return NULL;
+		return false;
 
 	libvlc_media_t *cur_media = libvlc_media_player_get_media_(c->media_player);
 	if (!cur_media)
-		return NULL;
+		return false;
 
-	struct media_file_data *found = NULL;
+	bool found = false;
+	char *cur_mrl = NULL;
+
+	pthread_mutex_lock(&c->mutex);
 	for (size_t i = 0; i < c->files.num; i++) {
 		if (c->files.array[i].media == cur_media) {
-			found = &c->files.array[i];
+			if (out_id)
+				*out_id = c->files.array[i].id;
+			if (out_path && c->files.array[i].path)
+				*out_path = bstrdup(c->files.array[i].path);
+			if (out_media) {
+				libvlc_media_retain_(c->files.array[i].media);
+				*out_media = c->files.array[i].media;
+			}
+			found = true;
 			break;
 		}
 	}
 
 	if (!found && libvlc_media_get_mrl_) {
-		char *cur_mrl = libvlc_media_get_mrl_(cur_media);
+		cur_mrl = libvlc_media_get_mrl_(cur_media);
 		if (cur_mrl) {
 			for (size_t i = 0; i < c->files.num; i++) {
+				if (!c->files.array[i].media)
+					continue;
 				char *mrl = libvlc_media_get_mrl_(c->files.array[i].media);
 				if (mrl) {
 					if (strcmp(cur_mrl, mrl) == 0) {
-						found = &c->files.array[i];
-						free(mrl);
+						if (out_id)
+							*out_id = c->files.array[i].id;
+						if (out_path && c->files.array[i].path)
+							*out_path = bstrdup(c->files.array[i].path);
+						if (out_media) {
+							libvlc_media_retain_(c->files.array[i].media);
+							*out_media = c->files.array[i].media;
+						}
+						vlc_free_ptr(mrl);
+						found = true;
 						break;
 					}
-					free(mrl);
+					vlc_free_ptr(mrl);
 				}
 			}
-			free(cur_mrl);
+			vlc_free_ptr(cur_mrl);
 		}
 	}
+	pthread_mutex_unlock(&c->mutex);
 
 	libvlc_media_release_(cur_media);
 	return found;
@@ -296,7 +335,7 @@ static void apply_audio_track_runtime(struct vlc_source *c, int track_index)
 	if (!c || !c->media_player || !libvlc_audio_set_track_)
 		return;
 
-	if (c->pairing_mode != PAIR_MODE_PASSTHROUGH)
+	if (atomic_load(&c->pairing_mode) != PAIR_MODE_PASSTHROUGH)
 		return;
 
 	if (!libvlc_audio_get_track_description_ || !libvlc_track_description_list_release_) {
@@ -503,10 +542,13 @@ static enum video_format convert_vlc_video_format(char *chroma, bool *full)
 			return ret;                              \
 		}                                                \
 	} while (false)
-#define CHROMA_CONV_FULL(val, new_val, ret)     \
-	do {                                    \
-		*full = true;                   \
-		CHROMA_CONV(val, new_val, ret); \
+#define CHROMA_CONV_FULL(val, new_val, ret)              \
+	do {                                             \
+		if (chroma_is(chroma, val)) {            \
+			*full = true;                    \
+			*(uint32_t *)chroma = (uint32_t)new_val; \
+			return ret;                      \
+		}                                        \
 	} while (false)
 
 	/* Hardware Decoded Surface formats -> System Memory NV12 via Direct3D11/9 staging download */
@@ -556,8 +598,6 @@ static enum video_format convert_vlc_video_format(char *chroma, bool *full)
 	CHROMA_CONV("NV16", MAKEFORMAT('U', 'Y', 'V', 'Y'), VIDEO_FORMAT_UYVY);
 	CHROMA_CONV("NV61", MAKEFORMAT('U', 'Y', 'V', 'Y'), VIDEO_FORMAT_UYVY);
 	CHROMA_CONV("I410", MAKEFORMAT('U', 'Y', 'V', 'Y'), VIDEO_FORMAT_UYVY);
-	CHROMA_CONV("I422", MAKEFORMAT('U', 'Y', 'V', 'Y'), VIDEO_FORMAT_UYVY);
-	CHROMA_CONV("Y42B", MAKEFORMAT('U', 'Y', 'V', 'Y'), VIDEO_FORMAT_UYVY);
 	CHROMA_CONV("J422", MAKEFORMAT('U', 'Y', 'V', 'Y'), VIDEO_FORMAT_UYVY);
 
 	/* 4:4:4 formats */
@@ -570,12 +610,11 @@ static enum video_format convert_vlc_video_format(char *chroma, bool *full)
 	CHROMA_CONV("J440", MAKEFORMAT('I', '4', '4', '4'), VIDEO_FORMAT_I444);
 
 	/* 4:1:0 formats */
-	CHROMA_CONV("YVU9", MAKEFORMAT('N', 'V', '1', '2'), VIDEO_FORMAT_UYVY);
-	CHROMA_CONV("I410", MAKEFORMAT('N', 'V', '1', '2'), VIDEO_FORMAT_UYVY);
+	CHROMA_CONV("YVU9", MAKEFORMAT('N', 'V', '1', '2'), VIDEO_FORMAT_NV12);
 
 	/* 4:1:1 formats */
-	CHROMA_CONV("I411", MAKEFORMAT('N', 'V', '1', '2'), VIDEO_FORMAT_UYVY);
-	CHROMA_CONV("Y41B", MAKEFORMAT('N', 'V', '1', '2'), VIDEO_FORMAT_UYVY);
+	CHROMA_CONV("I411", MAKEFORMAT('U', 'Y', 'V', 'Y'), VIDEO_FORMAT_UYVY);
+	CHROMA_CONV("Y41B", MAKEFORMAT('U', 'Y', 'V', 'Y'), VIDEO_FORMAT_UYVY);
 
 	/* greyscale formats */
 	CHROMA_TEST("GREY", VIDEO_FORMAT_Y800);
@@ -655,21 +694,26 @@ static void vlcs_get_metadata(void *data, calldata_t *cd)
 	struct vlc_source *vlcs = data;
 	const char *data_id = calldata_string(cd, "tag_id");
 
-	if (!vlcs || !data_id)
+	if (!vlcs || !vlcs->media_player || !data_id)
 		return;
 	libvlc_media_t *media = libvlc_media_player_get_media_(vlcs->media_player);
 
 	if (!media)
 		return;
 
-#define VLC_META(media, cd, did, tid, tag)                                               \
-	else if (strcmp(did, tid) == 0)                                                  \
-	{                                                                                \
-		calldata_set_string(cd, "tag_data", libvlc_media_get_meta_(media, tag)); \
+#define VLC_META(media, cd, did, tid, tag)                       \
+	else if (strcmp(did, tid) == 0)                          \
+	{                                                        \
+		char *val = libvlc_media_get_meta_(media, tag);  \
+		calldata_set_string(cd, "tag_data", val);        \
+		vlc_free_ptr(val);                               \
 	}
 
-	if (strcmp(data_id, "title") == 0)
-		calldata_set_string(cd, "tag_data", libvlc_media_get_meta_(media, libvlc_meta_Title));
+	if (strcmp(data_id, "title") == 0) {
+		char *val = libvlc_media_get_meta_(media, libvlc_meta_Title);
+		calldata_set_string(cd, "tag_data", val);
+		vlc_free_ptr(val);
+	}
 
 	VLC_META(media, cd, data_id, "artist", libvlc_meta_Artist)
 	VLC_META(media, cd, data_id, "genre", libvlc_meta_Genre)
@@ -902,9 +946,11 @@ static inline struct mxf_stream_ctx *get_mxf_stream_ctx(void *data)
 static void vlcs_audio_cleanup(void *data)
 {
 	struct mxf_stream_ctx *ctx = get_mxf_stream_ctx(data);
-	if (ctx && ctx->source && ctx->source->pairing_mode != PAIR_MODE_PASSTHROUGH) {
+	if (ctx && ctx->source) {
 		atomic_store(&ctx->is_active, false);
-		atomic_fetch_sub(&ctx->source->pairing_session.active_streams, 1);
+		if (atomic_exchange(&ctx->is_allocated, false)) {
+			atomic_fetch_sub(&ctx->source->pairing_session.active_streams, 1);
+		}
 		/* Memory remains permanently pinned in struct vlc_source. Zero free() called! */
 	}
 }
@@ -923,13 +969,14 @@ static void *pairing_audio_worker_thread(void *param)
 		if (!atomic_load_explicit(&c->pairing_session.worker_running, memory_order_acquire))
 			break;
 
-		if (c->pairing_mode == PAIR_MODE_PASSTHROUGH || atomic_load(&c->pairing_session.direct_stereo))
+		int mode = atomic_load(&c->pairing_mode);
+		if (mode == PAIR_MODE_PASSTHROUGH || atomic_load(&c->pairing_session.direct_stereo))
 			continue;
 
 		int slot_l = 0;
 		int slot_r = 1;
 
-		if (c->pairing_mode == PAIR_MODE_AUTO) {
+		if (mode == PAIR_MODE_AUTO) {
 			if (!atomic_load(&c->pairing_session.routing_locked)) {
 				int active_slots[MAX_STREAM_OUTPUTS];
 				int num_active = 0;
@@ -987,13 +1034,17 @@ static void *pairing_audio_worker_thread(void *param)
 				slot_l = atomic_load(&c->pairing_session.left_slot);
 				slot_r = atomic_load(&c->pairing_session.right_slot);
 			}
-		} else if (c->pairing_mode == PAIR_MODE_MANUAL_1_2) {
+		} else if (mode == PAIR_MODE_MANUAL_1_2) {
 			slot_l = 0; slot_r = 1;
-		} else if (c->pairing_mode == PAIR_MODE_MANUAL_1_3) {
+		} else if (mode == PAIR_MODE_MANUAL_1_3) {
 			slot_l = 0; slot_r = 2;
-		} else if (c->pairing_mode == PAIR_MODE_MANUAL_3_4) {
+		} else if (mode == PAIR_MODE_MANUAL_3_4) {
 			slot_l = 2; slot_r = 3;
 		}
+
+		uint32_t out_rate = atomic_load(&c->pairing_session.streams[slot_l].sample_rate);
+		if (out_rate == 0)
+			out_rate = 48000;
 
 		/* DUAL-MONO CENTER MIX (Single active track) */
 		if (slot_l == slot_r) {
@@ -1015,7 +1066,7 @@ static void *pairing_audio_worker_thread(void *param)
 						.frames = read_count,
 						.speakers = SPEAKERS_STEREO,
 						.format = AUDIO_FORMAT_16BIT,
-						.samples_per_sec = 48000,
+						.samples_per_sec = out_rate,
 						.timestamp = ts,
 					};
 					if (c->source)
@@ -1026,6 +1077,9 @@ static void *pairing_audio_worker_thread(void *param)
 		}
 
 		/* STEREO PAIRING VIA TIMELINE ALIGNER */
+		if (c->pairing_session.aligner.config.sample_rate != out_rate) {
+			mxf_timeline_aligner_set_format(&c->pairing_session.aligner, MXF_AUDIO_FMT_S16, out_rate);
+		}
 		mxf_timeline_aligner_set_queues(&c->pairing_session.aligner,
 						&c->pairing_session.stream_queues[slot_l],
 						&c->pairing_session.stream_queues[slot_r]);
@@ -1043,7 +1097,7 @@ static void *pairing_audio_worker_thread(void *param)
 					.frames = frames_aligned,
 					.speakers = SPEAKERS_STEREO,
 					.format = AUDIO_FORMAT_16BIT,
-					.samples_per_sec = 48000,
+					.samples_per_sec = out_rate,
 					.timestamp = ts,
 				};
 				if (c->source)
@@ -1070,7 +1124,7 @@ static void *pairing_audio_worker_thread(void *param)
 static void vlcs_audio_flush(void *data, int64_t pts)
 {
 	struct mxf_stream_ctx *ctx = get_mxf_stream_ctx(data);
-	if (ctx && ctx->source && ctx->source->pairing_mode != PAIR_MODE_PASSTHROUGH) {
+	if (ctx && ctx->source && atomic_load(&ctx->source->pairing_mode) != PAIR_MODE_PASSTHROUGH) {
 		/* Option B: Autonomously increment this stream's independent seek sequence counter.
 		 * 100% lock-free, zero cross-stream reading, zero inter-thread contention! */
 		atomic_fetch_add_explicit(&ctx->stream_epoch, 1, memory_order_release);
@@ -1083,28 +1137,37 @@ static void vlcs_audio_flush(void *data, int64_t pts)
 
 static void vlcs_audio_play(void *data, const void *samples, unsigned count, int64_t pts)
 {
-	struct vlc_source *c = NULL;
+	if (!data || !samples || count == 0)
+		return;
+
 	struct mxf_stream_ctx *ctx = get_mxf_stream_ctx(data);
+	struct vlc_source *c = ctx ? ctx->source : (struct vlc_source *)data;
+	if (!c || !c->source)
+		return;
 
-	if (ctx && ctx->source && ctx->source->pairing_mode != PAIR_MODE_PASSTHROUGH) {
-		c = ctx->source;
-	} else {
-		c = (struct vlc_source *)data;
-	}
+	int mode = atomic_load(&c->pairing_mode);
 
-	/* 100% UNTOUCHED PASS-THROUGH LOGIC (WITH REALLOC SIZE BUG FIX) */
-	if (!c || c->pairing_mode == PAIR_MODE_PASSTHROUGH) {
-		if (!c || !c->source)
+	/* 100% SAFE PASS-THROUGH LOGIC */
+	if (mode == PAIR_MODE_PASSTHROUGH) {
+		if (ctx) {
+			/* Stream was opened in multi-track mode before user switched mode;
+			 * never access c->audio with an uninitialized buffer. */
 			return;
+		}
 		size_t size = get_audio_size(c->audio.format, c->audio.speakers, count);
+		if (size == 0)
+			return;
 
 		if (c->audio_capacity < size) {
 			c->audio.data[0] = brealloc((void *)c->audio.data[0], size);
 			c->audio_capacity = size;
 		}
+		if (!c->audio.data[0])
+			return;
 
 		memcpy((void *)c->audio.data[0], samples, size);
-		c->audio.timestamp = (uint64_t)pts * 1000ULL - time_start;
+		uint64_t pts_ns = (uint64_t)pts * 1000ULL;
+		c->audio.timestamp = (pts_ns >= time_start) ? (pts_ns - time_start) : 0;
 		c->audio.frames = count;
 
 		obs_source_output_audio(c->source, &c->audio);
@@ -1118,13 +1181,14 @@ static void vlcs_audio_play(void *data, const void *samples, unsigned count, int
 	/* If native stereo was detected on Stream 0: direct stereo output */
 	if (atomic_load(&c->pairing_session.direct_stereo)) {
 		if (ctx->slot_id == 0 && c->source) {
+			uint64_t rate = atomic_load(&ctx->sample_rate);
 			uint64_t ts = ((uint64_t)pts * 1000ULL >= time_start) ? ((uint64_t)pts * 1000ULL - time_start) : 0;
 			struct obs_source_audio direct_audio = {
 				.data = {(const uint8_t *)samples},
 				.frames = count,
 				.speakers = SPEAKERS_STEREO,
 				.format = AUDIO_FORMAT_16BIT,
-				.samples_per_sec = ctx->sample_rate ? ctx->sample_rate : 48000,
+				.samples_per_sec = rate ? (uint32_t)rate : 48000,
 				.timestamp = ts,
 			};
 			obs_source_output_audio(c->source, &direct_audio);
@@ -1163,8 +1227,10 @@ static int vlcs_audio_setup(void **p_data, char *format, unsigned *rate, unsigne
 	if (!c)
 		return -1;
 
+	int mode = atomic_load(&c->pairing_mode);
+
 	/* In Pass-through mode: 100% original OBS logic */
-	if (c->pairing_mode == PAIR_MODE_PASSTHROUGH) {
+	if (mode == PAIR_MODE_PASSTHROUGH) {
 		enum audio_format new_audio_format;
 		struct obs_audio_info aoi;
 		obs_get_audio_info(&aoi);
@@ -1189,17 +1255,25 @@ static int vlcs_audio_setup(void **p_data, char *format, unsigned *rate, unsigne
 		return 0;
 	}
 
-	/* In Multi-track / Auto Mode: */
-	int slot = atomic_fetch_add(&c->pairing_session.active_streams, 1);
-	if (slot >= MAX_STREAM_OUTPUTS)
+	/* In Multi-track / Auto Mode: claim first free slot atomically to preserve SPSC guarantee */
+	int slot = -1;
+	for (int i = 0; i < MAX_STREAM_OUTPUTS; i++) {
+		bool expected = false;
+		if (atomic_compare_exchange_strong(&c->pairing_session.streams[i].is_allocated, &expected, true)) {
+			slot = i;
+			break;
+		}
+	}
+	if (slot < 0)
 		return -1;
+
+	atomic_fetch_add(&c->pairing_session.active_streams, 1);
 
 	struct mxf_stream_ctx *ctx = &c->pairing_session.streams[slot];
 	ctx->magic = MXF_STREAM_MAGIC;
 	ctx->slot_id = slot;
 	ctx->channels = *channels;
-	ctx->sample_rate = *rate;
-	atomic_store(&ctx->is_active, true);
+	atomic_store(&ctx->sample_rate, *rate ? *rate : 48000);
 	atomic_store(&ctx->stream_epoch, 0);
 	atomic_store(&ctx->total_energy_accum, 0);
 	atomic_store(&ctx->total_samples_received, 0);
@@ -1207,6 +1281,7 @@ static int vlcs_audio_setup(void **p_data, char *format, unsigned *rate, unsigne
 	ctx->first_pts = -1;
 	ctx->generation = c->pairing_session.generation;
 	ctx->source = c;
+	atomic_store(&ctx->is_active, true);
 
 	/* If first stream already has 2 or more channels (native stereo/multichannel): */
 	if (slot == 0 && *channels >= 2) {
@@ -1220,7 +1295,7 @@ static int vlcs_audio_setup(void **p_data, char *format, unsigned *rate, unsigne
 	}
 
 	blog(LOG_INFO, "[vlc-video] Multi-track stream %d initialized: rate=%u, channels=%u (mode %d)",
-	     slot, *rate, *channels, (int)c->pairing_mode);
+	     slot, *rate, *channels, mode);
 
 	*channels = 1;
 	*(uint32_t *)format = (uint32_t)MAKEFORMAT('S', '1', '6', 'N');
@@ -1265,7 +1340,7 @@ static void add_file(struct vlc_source *c, media_file_array_t *new_files, const 
 			libvlc_media_add_option_(new_media, network_caching_option.array);
 			dstr_free(&network_caching_option);
 		}
-		if (c->pairing_mode == PAIR_MODE_PASSTHROUGH) {
+		if (atomic_load(&c->pairing_mode) == PAIR_MODE_PASSTHROUGH) {
 			struct dstr track_option = {0};
 			dstr_catf(&track_option, ":audio-track=%d", track_index - 1);
 			libvlc_media_add_option_(new_media, track_option.array);
@@ -1275,12 +1350,13 @@ static void add_file(struct vlc_source *c, media_file_array_t *new_files, const 
 			libvlc_media_add_option_(new_media, ":sout=#duplicate{dst=display}");
 		}
 
-		struct dstr sub_option = {0};
 		if (subtitle_enable) {
+			struct dstr sub_option = {0};
 			dstr_catf(&sub_option, ":sub-track=%d", subtitle_index - 1);
+			if (sub_option.array && *sub_option.array)
+				libvlc_media_add_option_(new_media, sub_option.array);
+			dstr_free(&sub_option);
 		}
-		libvlc_media_add_option_(new_media, sub_option.array);
-		dstr_free(&sub_option);
 
 		if (subtitle_enable && c->sub_settings.custom_enable) {
 			apply_custom_subtitle_settings(c);
@@ -1462,7 +1538,7 @@ static void vlcs_update(void *data, obs_data_t *settings)
 	behavior = obs_data_get_string(settings, S_BEHAVIOR);
 	network_caching = (int)obs_data_get_int(settings, S_NETWORK_CACHING);
 	track_index = (int)obs_data_get_int(settings, S_TRACK);
-	c->pairing_mode = (enum mxf_pairing_mode)obs_data_get_int(settings, S_STEREO_PAIRING_MODE);
+	atomic_store(&c->pairing_mode, (int)obs_data_get_int(settings, S_STEREO_PAIRING_MODE));
 	subtitle_index = (int)obs_data_get_int(settings, S_SUBTITLE_TRACK);
 	subtitle_enable = obs_data_get_bool(settings, S_SUBTITLE_ENABLE);
 	shuffle_val = obs_data_get_bool(settings, S_SHUFFLE);
@@ -1487,14 +1563,19 @@ static void vlcs_update(void *data, obs_data_t *settings)
 	c->sub_settings.shadow_distance = (int)obs_data_get_int(settings, S_SUBTITLE_SHADOW);
 	c->sub_settings.shadow_color = (uint32_t)obs_data_get_int(settings, S_SUBTITLE_SHADOW_COLOR);
 	int s_op = (int)obs_data_get_int(settings, S_SUBTITLE_SHADOW_OPACITY);
-	c->sub_settings.shadow_opacity = (s_op > 0) ? s_op : 100;
+	if (s_op < 0)
+		s_op = 0;
+	if (s_op > 100)
+		s_op = 100;
+	c->sub_settings.shadow_opacity = s_op;
 	c->sub_settings.bg_enable = obs_data_get_bool(settings, S_SUBTITLE_BG_ENABLE);
 	c->sub_settings.bg_color = (uint32_t)obs_data_get_int(settings, S_SUBTITLE_BG_COLOR);
 	c->sub_settings.bg_opacity = (int)obs_data_get_int(settings, S_SUBTITLE_BG_OPACITY);
 	c->sub_settings.margin = (int)obs_data_get_int(settings, S_SUBTITLE_MARGIN);
 	c->sub_settings.override_ass = obs_data_get_bool(settings, S_SUBTITLE_OVERRIDE_ASS);
 
-	apply_custom_subtitle_settings(c);
+	if (subtitle_enable && c->sub_settings.custom_enable)
+		apply_custom_subtitle_settings(c);
 
 	c->behavior = BEHAVIOR_STOP_RESTART;
 	if (astrcmpi(behavior, S_BEHAVIOR_PAUSE_UNPAUSE) == 0) {
@@ -1572,9 +1653,11 @@ static void vlcs_update(void *data, obs_data_t *settings)
 	c->network_caching = network_caching;
 
 	/* ------------------------------------- */
-	/* Check currently playing item */
-	struct media_file_data *cur_playing = get_current_playing_file(c);
-	bool is_playing = (cur_playing != NULL);
+	/* Check currently playing item (thread-safe copy, no raw pointer into c->files) */
+	uint64_t cur_playing_id = 0;
+	char *cur_playing_path = NULL;
+	libvlc_media_t *cur_playing_media = NULL;
+	bool is_playing = get_current_playing_info(c, &cur_playing_id, &cur_playing_path, &cur_playing_media);
 
 	/* ------------------------------------- */
 	/* 4. Clear Playlist */
@@ -1585,7 +1668,7 @@ static void vlcs_update(void *data, obs_data_t *settings)
 		if (c->source)
 			obs_source_output_video(c->source, NULL);
 
-		if (c->media_list) {
+		if (c->media_list && libvlc_media_list_count_ && libvlc_media_list_remove_index_) {
 			libvlc_media_list_lock_(c->media_list);
 			while (libvlc_media_list_count_(c->media_list) > 0)
 				libvlc_media_list_remove_index_(c->media_list, 0);
@@ -1601,10 +1684,15 @@ static void vlcs_update(void *data, obs_data_t *settings)
 		atomic_store(&c->pairing_session.direct_stereo, false);
 		atomic_store(&c->pairing_session.active_streams, 0);
 		for (int i = 0; i < MAX_STREAM_OUTPUTS; i++) {
+			atomic_store(&c->pairing_session.streams[i].is_allocated, false);
+			atomic_store(&c->pairing_session.streams[i].is_active, false);
 			spsc_ring_buffer_reset(&c->pairing_session.stream_queues[i]);
 		}
 		mxf_timeline_aligner_reset(&c->pairing_session.aligner);
 
+		bfree(cur_playing_path);
+		if (cur_playing_media)
+			libvlc_media_release_(cur_playing_media);
 		obs_data_array_release(array);
 		return;
 	}
@@ -1621,8 +1709,10 @@ static void vlcs_update(void *data, obs_data_t *settings)
 			c->media_list = libvlc_media_list_new_(libvlc);
 
 		libvlc_media_list_lock_(c->media_list);
-		while (libvlc_media_list_count_(c->media_list) > 0)
-			libvlc_media_list_remove_index_(c->media_list, 0);
+		if (libvlc_media_list_count_ && libvlc_media_list_remove_index_) {
+			while (libvlc_media_list_count_(c->media_list) > 0)
+				libvlc_media_list_remove_index_(c->media_list, 0);
+		}
 		for (size_t i = 0; i < c->files.num; i++)
 			libvlc_media_list_add_media_(c->media_list, c->files.array[i].media);
 		libvlc_media_list_unlock_(c->media_list);
@@ -1639,6 +1729,9 @@ static void vlcs_update(void *data, obs_data_t *settings)
 			obs_source_output_video(c->source, NULL);
 		}
 
+		bfree(cur_playing_path);
+		if (cur_playing_media)
+			libvlc_media_release_(cur_playing_media);
 		obs_data_array_release(array);
 		return;
 	}
@@ -1646,20 +1739,20 @@ static void vlcs_update(void *data, obs_data_t *settings)
 	/* ------------------------------------- */
 	/* 3. Remove Files from Playlist: check if currently playing file was removed */
 	bool cur_playing_in_new = false;
-	if (cur_playing) {
+	if (is_playing) {
 		for (size_t i = 0; i < new_files.num; i++) {
-			if (new_files.array[i].id == cur_playing->id ||
-			    (cur_playing->path && new_files.array[i].path &&
-			     strcmp(new_files.array[i].path, cur_playing->path) == 0)) {
+			if ((cur_playing_id > 0 && new_files.array[i].id == cur_playing_id) ||
+			    (cur_playing_path && new_files.array[i].path &&
+			     strcmp(new_files.array[i].path, cur_playing_path) == 0)) {
 				cur_playing_in_new = true;
 				break;
 			}
 		}
 	}
 
-	if (is_playing && cur_playing && !cur_playing_in_new) {
+	if (is_playing && !cur_playing_in_new) {
 #ifdef _WIN32
-		const char *fname = cur_playing->path;
+		const char *fname = cur_playing_path ? cur_playing_path : "";
 		const char *slash = strrchr(fname, '\\');
 		if (!slash)
 			slash = strrchr(fname, '/');
@@ -1668,9 +1761,14 @@ static void vlcs_update(void *data, obs_data_t *settings)
 
 		const char *msg_format = obs_module_text("RemovePlayingItem.Message");
 		const char *dialog_title = obs_module_text("RemovePlayingItem.Title");
+		if (!msg_format)
+			msg_format = "The following file is currently playing:\n\n\"%s\"\n\nRemove it and stop playback?";
+		if (!dialog_title)
+			dialog_title = "OBS Studio - Remove Currently Playing Item";
 
 		struct dstr formatted_msg = {0};
-		dstr_catf(&formatted_msg, msg_format, fname);
+		dstr_copy(&formatted_msg, msg_format);
+		dstr_replace(&formatted_msg, "%s", fname);
 
 		wchar_t wmsg[1024] = {0};
 		wchar_t wtitle[256] = {0};
@@ -1691,6 +1789,7 @@ static void vlcs_update(void *data, obs_data_t *settings)
 
 			/* Restore settings array to original c->files so OBS UI remains unchanged */
 			obs_data_array_t *orig_array = obs_data_array_create();
+			pthread_mutex_lock(&c->mutex);
 			for (size_t i = 0; i < c->files.num; i++) {
 				obs_data_t *orig_item = obs_data_create();
 				obs_data_set_string(orig_item, "value", c->files.array[i].path);
@@ -1698,8 +1797,12 @@ static void vlcs_update(void *data, obs_data_t *settings)
 				obs_data_array_push_back(orig_array, orig_item);
 				obs_data_release(orig_item);
 			}
+			pthread_mutex_unlock(&c->mutex);
 			obs_data_set_array(settings, S_PLAYLIST, orig_array);
 			obs_data_array_release(orig_array);
+			bfree(cur_playing_path);
+			if (cur_playing_media)
+				libvlc_media_release_(cur_playing_media);
 			obs_data_array_release(array);
 			return;
 		}
@@ -1721,8 +1824,10 @@ static void vlcs_update(void *data, obs_data_t *settings)
 			c->media_list = libvlc_media_list_new_(libvlc);
 
 		libvlc_media_list_lock_(c->media_list);
-		while (libvlc_media_list_count_(c->media_list) > 0)
-			libvlc_media_list_remove_index_(c->media_list, 0);
+		if (libvlc_media_list_count_ && libvlc_media_list_remove_index_) {
+			while (libvlc_media_list_count_(c->media_list) > 0)
+				libvlc_media_list_remove_index_(c->media_list, 0);
+		}
 		for (size_t i = 0; i < c->files.num; i++)
 			libvlc_media_list_add_media_(c->media_list, c->files.array[i].media);
 		libvlc_media_list_unlock_(c->media_list);
@@ -1732,6 +1837,9 @@ static void vlcs_update(void *data, obs_data_t *settings)
 			c->media_list_player, c->loop ? libvlc_playback_mode_loop : libvlc_playback_mode_default);
 
 		/* Do not automatically advance to next item (do not call play) */
+		bfree(cur_playing_path);
+		if (cur_playing_media)
+			libvlc_media_release_(cur_playing_media);
 		obs_data_array_release(array);
 		return;
 	}
@@ -1761,13 +1869,17 @@ static void vlcs_update(void *data, obs_data_t *settings)
 	if (playlist_identical && !hw_decode_changed) {
 		/* Only non-playlist properties changed. Playback continues uninterrupted! */
 		free_files(&new_files);
+		bfree(cur_playing_path);
+		if (cur_playing_media)
+			libvlc_media_release_(cur_playing_media);
 		obs_data_array_release(array);
 		return;
 	}
 
 	/* ------------------------------------- */
 	/* If currently playing and hw_decode hasn't changed: seamlessly update playlist */
-	if (is_playing && !hw_decode_changed) {
+	if (is_playing && !hw_decode_changed && c->media_list &&
+	    libvlc_media_list_remove_index_ && libvlc_media_list_index_of_item_) {
 		/* 1. Append newly added files */
 		libvlc_media_list_lock_(c->media_list);
 		for (size_t i = 0; i < new_files.num; i++) {
@@ -1787,7 +1899,7 @@ static void vlcs_update(void *data, obs_data_t *settings)
 			}
 		}
 
-		/* 2. Remove files that were deleted (cur_playing is guaranteed not in this set) */
+		/* 2. Remove files that were deleted (never remove cur_playing_id) */
 		for (size_t j = c->files.num; j > 0; j--) {
 			size_t idx = j - 1;
 			bool found_in_new = false;
@@ -1799,7 +1911,7 @@ static void vlcs_update(void *data, obs_data_t *settings)
 					break;
 				}
 			}
-			if (!found_in_new && &c->files.array[idx] != cur_playing) {
+			if (!found_in_new && c->files.array[idx].id != cur_playing_id) {
 				int m_idx = libvlc_media_list_index_of_item_(c->media_list,
 									      c->files.array[idx].media);
 				if (m_idx >= 0) {
@@ -1817,9 +1929,16 @@ static void vlcs_update(void *data, obs_data_t *settings)
 		pthread_mutex_unlock(&c->mutex);
 		free_files(&old_files);
 
+		bfree(cur_playing_path);
+		if (cur_playing_media)
+			libvlc_media_release_(cur_playing_media);
 		obs_data_array_release(array);
 		return;
 	}
+
+	bfree(cur_playing_path);
+	if (cur_playing_media)
+		libvlc_media_release_(cur_playing_media);
 
 	/* ------------------------------------- */
 	/* Otherwise (stopped, or hw_decode changed): standard clean restart */
@@ -1860,8 +1979,10 @@ static void vlcs_update(void *data, obs_data_t *settings)
 		c->media_list = libvlc_media_list_new_(libvlc);
 
 	libvlc_media_list_lock_(c->media_list);
-	while (libvlc_media_list_count_(c->media_list) > 0)
-		libvlc_media_list_remove_index_(c->media_list, 0);
+	if (libvlc_media_list_count_ && libvlc_media_list_remove_index_) {
+		while (libvlc_media_list_count_(c->media_list) > 0)
+			libvlc_media_list_remove_index_(c->media_list, 0);
+	}
 	for (size_t i = 0; i < c->files.num; i++)
 		libvlc_media_list_add_media_(c->media_list, c->files.array[i].media);
 	libvlc_media_list_unlock_(c->media_list);
@@ -1888,7 +2009,6 @@ static void vlcs_started(const struct libvlc_event_t *event, void *data)
 
 	atomic_store(&c->pairing_session.routing_locked, false);
 	atomic_store(&c->pairing_session.direct_stereo, false);
-	atomic_store(&c->pairing_session.active_streams, 0);
 	for (int i = 0; i < MAX_STREAM_OUTPUTS; i++) {
 		spsc_ring_buffer_reset(&c->pairing_session.stream_queues[i]);
 		atomic_store(&c->pairing_session.streams[i].total_energy_accum, 0);
@@ -2129,7 +2249,9 @@ static void *vlcs_create(obs_data_t *settings, obs_source_t *source)
 		c->pairing_session.streams[i].slot_id = i;
 		c->pairing_session.streams[i].source = c;
 		atomic_store(&c->pairing_session.streams[i].stream_epoch, 0);
+		atomic_store(&c->pairing_session.streams[i].is_allocated, false);
 		atomic_store(&c->pairing_session.streams[i].is_active, false);
+		atomic_store(&c->pairing_session.streams[i].sample_rate, 48000);
 		atomic_store(&c->pairing_session.streams[i].total_energy_accum, 0);
 		atomic_store(&c->pairing_session.streams[i].total_samples_received, 0);
 	}

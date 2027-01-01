@@ -24,10 +24,10 @@ jobs:
         run: |
           "C:\msys64\mingw64\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
 
-      - name: Download OBS Studio binaries for linking
+      - name: Download OBS Studio binaries for linking (OBS 31.1.1 baseline for 31-33+ ABI compatibility)
         shell: pwsh
         run: |
-          Invoke-WebRequest -Uri "https://github.com/obsproject/obs-studio/releases/download/33.0.3/OBS-Studio-33.0.3-Windows-x64.zip" -OutFile "obs.zip"
+          Invoke-WebRequest -Uri "https://github.com/obsproject/obs-studio/releases/download/31.1.1/OBS-Studio-31.1.1-Windows-x64.zip" -OutFile "obs.zip"
           Expand-Archive obs.zip -DestinationPath "obs-studio"
 
       - name: Configure CMake
@@ -223,7 +223,7 @@ jobs:
 
           pkgbuild --root pkg-root \
                    --identifier com.kubolive.obs-vlc \
-                   --version 1.0.0 \
+                   --version 1.0.1 \
                    --install-location "/" \
                    --scripts pkg-scripts \
                    component.pkg

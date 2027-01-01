@@ -104,6 +104,14 @@ bool spsc_ring_buffer_write_epoch(spsc_ring_buffer_t *q, const void *samples, ui
 		return false;
 	}
 
+	/* Atomic reject if metadata ring is full to prevent sample/PTS desync */
+	uint32_t mw = atomic_load_explicit(&q->meta_write_idx, memory_order_relaxed);
+	uint32_t mr = atomic_load_explicit(&q->meta_read_idx, memory_order_acquire);
+	if ((mw - mr) >= MXF_MAX_BLOCK_ENTRIES) {
+		atomic_fetch_add_explicit(&q->overflow_count, count, memory_order_relaxed);
+		return false;
+	}
+
 	/* Copy sample data into circular buffer */
 	uint32_t cap = q->capacity_samples;
 	uint32_t offset = w % cap;
@@ -119,15 +127,11 @@ bool spsc_ring_buffer_write_epoch(spsc_ring_buffer_t *q, const void *samples, ui
 	}
 
 	/* Record block metadata in auxiliary meta ring */
-	uint32_t mw = atomic_load_explicit(&q->meta_write_idx, memory_order_relaxed);
-	uint32_t mr = atomic_load_explicit(&q->meta_read_idx, memory_order_acquire);
-	if ((mw - mr) < MXF_MAX_BLOCK_ENTRIES) {
-		uint32_t meta_pos = mw % MXF_MAX_BLOCK_ENTRIES;
-		q->meta_ring[meta_pos].pts = pts;
-		q->meta_ring[meta_pos].sample_count = count;
-		q->meta_ring[meta_pos].epoch = epoch;
-		atomic_store_explicit(&q->meta_write_idx, mw + 1, memory_order_release);
-	}
+	uint32_t meta_pos = mw % MXF_MAX_BLOCK_ENTRIES;
+	q->meta_ring[meta_pos].pts = pts;
+	q->meta_ring[meta_pos].sample_count = count;
+	q->meta_ring[meta_pos].epoch = epoch;
+	atomic_store_explicit(&q->meta_write_idx, mw + 1, memory_order_release);
 
 	/* Publish written samples to consumer with release semantics */
 	atomic_store_explicit(&q->write_idx, w + count, memory_order_release);

@@ -7,9 +7,9 @@ echo "         (vlc-video) plugin of OBS Studio. Back up your original plugin fi
 echo "         before replacing it."
 echo "================================================================================"
 
-# Backup original file if exists
+# Backup original file once (do not overwrite an existing backup on upgrades)
 TARGET="/usr/lib/x86_64-linux-gnu/obs-plugins/vlc-video.so"
-if [ -f "$TARGET" ]; then
+if [ -f "$TARGET" ] && [ ! -f "${TARGET}.bak" ]; then
     echo "Creating backup at ${TARGET}.bak..."
     cp "$TARGET" "${TARGET}.bak" 2>/dev/null || true
 fi

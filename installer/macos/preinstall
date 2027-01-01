@@ -10,7 +10,7 @@ echo "==========================================================================
 BACKUP_DIR="/Library/Application Support/obs-studio/plugins/vlc-video/backup"
 mkdir -p "$BACKUP_DIR"
 
-if [ -f "/Applications/OBS.app/Contents/PlugIns/vlc-video.so" ]; then
+if [ -f "/Applications/OBS.app/Contents/PlugIns/vlc-video.so" ] && [ ! -f "$BACKUP_DIR/vlc-video.so.bak" ]; then
     cp "/Applications/OBS.app/Contents/PlugIns/vlc-video.so" "$BACKUP_DIR/vlc-video.so.bak" 2>/dev/null || true
 fi
 

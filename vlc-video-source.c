@@ -434,6 +434,18 @@ static inline uint32_t obs_to_vlc_color(uint32_t c)
 	return (r << 16) | (g << 8) | b;
 }
 
+static inline float compute_vlc_shadow_distance(int shadow_val)
+{
+	if (shadow_val <= 0)
+		return 0.06f;
+	float dist = (float)shadow_val / 100.0f;
+	if (dist < 0.02f)
+		dist = 0.02f;
+	if (dist > 1.0f)
+		dist = 1.0f;
+	return dist;
+}
+
 static void apply_custom_subtitle_settings(struct vlc_source *c)
 {
 	if (!config_PutPsz_ || !config_PutInt_ || !config_PutFloat_)
@@ -460,17 +472,7 @@ static void apply_custom_subtitle_settings(struct vlc_source *c)
 
 		/* Shadow */
 		if (c->sub_settings.shadow_enable) {
-			float shadow_dist = 0.60f;
-			if (c->sub_settings.shadow_distance <= 4 && c->sub_settings.shadow_distance >= 1) {
-				if (c->sub_settings.shadow_distance == 1) shadow_dist = 0.30f;
-				else if (c->sub_settings.shadow_distance == 2) shadow_dist = 0.50f;
-				else if (c->sub_settings.shadow_distance == 3) shadow_dist = 0.70f;
-				else if (c->sub_settings.shadow_distance == 4) shadow_dist = 0.90f;
-			} else if (c->sub_settings.shadow_distance > 4) {
-				shadow_dist = (float)c->sub_settings.shadow_distance / 100.0f;
-				if (shadow_dist > 1.0f) shadow_dist = 1.0f;
-				if (shadow_dist < 0.05f) shadow_dist = 0.05f;
-			}
+			float shadow_dist = compute_vlc_shadow_distance(c->sub_settings.shadow_distance);
 
 			int shadow_op = (c->sub_settings.shadow_opacity * 255) / 100;
 			if (shadow_op > 255) shadow_op = 255;
@@ -1447,17 +1449,7 @@ static void add_file(struct vlc_source *c, media_file_array_t *new_files, const 
 			}
 
 			if (c->sub_settings.shadow_enable) {
-				float dist = 0.60f;
-				if (c->sub_settings.shadow_distance <= 4 && c->sub_settings.shadow_distance >= 1) {
-					if (c->sub_settings.shadow_distance == 1) dist = 0.30f;
-					else if (c->sub_settings.shadow_distance == 2) dist = 0.50f;
-					else if (c->sub_settings.shadow_distance == 3) dist = 0.70f;
-					else if (c->sub_settings.shadow_distance == 4) dist = 0.90f;
-				} else if (c->sub_settings.shadow_distance > 4) {
-					dist = (float)c->sub_settings.shadow_distance / 100.0f;
-					if (dist > 1.0f) dist = 1.0f;
-					if (dist < 0.05f) dist = 0.05f;
-				}
+				float dist = compute_vlc_shadow_distance(c->sub_settings.shadow_distance);
 				struct dstr shadow_dist_opt = {0};
 				dstr_catf(&shadow_dist_opt, ":freetype-shadow-distance=%.2f", dist);
 				libvlc_media_add_option_(new_media, shadow_dist_opt.array);
@@ -2405,12 +2397,12 @@ static void vlcs_defaults(obs_data_t *settings)
 
 	obs_data_set_default_int(settings, S_SUBTITLE_COLOR, 0xFFFFFF);         /* White */
 	obs_data_set_default_bool(settings, S_SUBTITLE_OUTLINE_ENABLE, true);
-	obs_data_set_default_int(settings, S_SUBTITLE_OUTLINE, 2);              /* Normal (2px) */
+	obs_data_set_default_int(settings, S_SUBTITLE_OUTLINE, 4);              /* Normal (VLC scale: 2/4/6) */
 	obs_data_set_default_int(settings, S_SUBTITLE_OUTLINE_COLOR, 0x000000); /* Black */
 	obs_data_set_default_bool(settings, S_SUBTITLE_SHADOW_ENABLE, false);
-	obs_data_set_default_int(settings, S_SUBTITLE_SHADOW, 60);              /* 60% */
+	obs_data_set_default_int(settings, S_SUBTITLE_SHADOW, 6);               /* 0.06 (VLC native default) */
 	obs_data_set_default_int(settings, S_SUBTITLE_SHADOW_COLOR, 0x000000);  /* Black */
-	obs_data_set_default_int(settings, S_SUBTITLE_SHADOW_OPACITY, 100);     /* 100% */
+	obs_data_set_default_int(settings, S_SUBTITLE_SHADOW_OPACITY, 60);      /* 60% */
 	obs_data_set_default_bool(settings, S_SUBTITLE_BG_ENABLE, false);
 	obs_data_set_default_int(settings, S_SUBTITLE_BG_COLOR, 0x000000);      /* Black */
 	obs_data_set_default_int(settings, S_SUBTITLE_BG_OPACITY, 60);          /* 60% */
@@ -2542,16 +2534,16 @@ static obs_properties_t *vlcs_properties(void *data)
 
 	obs_property_t *p_outline = obs_properties_add_list(ppts, S_SUBTITLE_OUTLINE, T_SUBTITLE_OUTLINE,
 							    OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
-	obs_property_list_add_int(p_outline, T_SUBTITLE_OUTLINE_THIN, 1);
-	obs_property_list_add_int(p_outline, T_SUBTITLE_OUTLINE_NORMAL, 2);
-	obs_property_list_add_int(p_outline, T_SUBTITLE_OUTLINE_THICK, 3);
+	obs_property_list_add_int(p_outline, T_SUBTITLE_OUTLINE_THIN, 2);
+	obs_property_list_add_int(p_outline, T_SUBTITLE_OUTLINE_NORMAL, 4);
+	obs_property_list_add_int(p_outline, T_SUBTITLE_OUTLINE_THICK, 6);
 
 	obs_properties_add_color(ppts, S_SUBTITLE_OUTLINE_COLOR, T_SUBTITLE_OUTLINE_COLOR);
 
 	p = obs_properties_add_bool(ppts, S_SUBTITLE_SHADOW_ENABLE, T_SUBTITLE_SHADOW_ENABLE);
 	obs_property_set_modified_callback(p, sub_custom_enable_modified);
 
-	obs_property_t *p_shadow = obs_properties_add_int_slider(ppts, S_SUBTITLE_SHADOW, T_SUBTITLE_SHADOW, 10, 100, 5);
+	obs_property_t *p_shadow = obs_properties_add_int_slider(ppts, S_SUBTITLE_SHADOW, T_SUBTITLE_SHADOW, 2, 25, 1);
 	obs_property_int_set_suffix(p_shadow, " %");
 
 	obs_properties_add_color(ppts, S_SUBTITLE_SHADOW_COLOR, T_SUBTITLE_SHADOW_COLOR);

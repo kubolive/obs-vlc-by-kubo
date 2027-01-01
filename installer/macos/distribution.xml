@@ -13,5 +13,5 @@
     <choice id="com.kubolive.obs-vlc" visible="false">
         <pkg-ref id="com.kubolive.obs-vlc"/>
     </choice>
-    <pkg-ref id="com.kubolive.obs-vlc" version="1.0.1" onConclusion="none">component.pkg</pkg-ref>
+    <pkg-ref id="com.kubolive.obs-vlc" version="1.0.2" onConclusion="none">component.pkg</pkg-ref>
 </installer-gui-script>

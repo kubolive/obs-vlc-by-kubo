@@ -297,6 +297,11 @@ bool load_libvlc(void)
 	const char *argv[] = {
 		"--avcodec-hw=any",
 		"--deinterlace=0",
+		"--no-metadata-network-access",
+		"--no-video-title-show",
+		"--no-stats",
+		"--file-caching=100",
+		"--sout-mux-caching=50",
 	};
 	libvlc = libvlc_new_(sizeof(argv) / sizeof(argv[0]), argv);
 	if (!libvlc) {

@@ -991,7 +991,7 @@ static void *pairing_audio_worker_thread(void *param)
 					if (samples > max_samples)
 						max_samples = samples;
 
-					if (samples >= 960) {
+					if (samples >= 480) {
 						uint64_t mean_energy = energy / samples;
 						/* Threshold: mean_energy > 400 (RMS > 20, ~ -64 dBFS) indicates active audio */
 						if (mean_energy > 400) {
@@ -1011,7 +1011,7 @@ static void *pairing_audio_worker_thread(void *param)
 					     slot_l + 1, slot_r + 1);
 				} else if (num_active == 1) {
 					/* If only 1 total stream opened, or grace period elapsed without partner: lock Dual-Mono */
-					if (total_active_streams <= 1 || max_samples >= 7200) {
+					if (total_active_streams <= 1 || max_samples >= 2400) {
 						slot_l = active_slots[0];
 						slot_r = active_slots[0];
 						atomic_store(&c->pairing_session.left_slot, slot_l);
@@ -1304,6 +1304,14 @@ static int vlcs_audio_setup(void **p_data, char *format, unsigned *rate, unsigne
 	return 0;
 }
 
+static bool is_mxf_path(const char *path)
+{
+	if (!path || !*path)
+		return false;
+	const char *ext = os_get_path_extension(path);
+	return ext && astrcmpi(ext, ".mxf") == 0;
+}
+
 static void add_file(struct vlc_source *c, media_file_array_t *new_files, const char *path, int network_caching,
 		     int track_index, int subtitle_index, bool subtitle_enable, uint64_t item_id)
 {
@@ -1311,6 +1319,7 @@ static void add_file(struct vlc_source *c, media_file_array_t *new_files, const 
 	struct dstr new_path = {0};
 	libvlc_media_t *new_media;
 	bool is_url = path && strstr(path, "://") != NULL;
+	bool is_mxf = is_mxf_path(path);
 
 	dstr_copy(&new_path, path);
 #ifdef _WIN32
@@ -1332,6 +1341,22 @@ static void add_file(struct vlc_source *c, media_file_array_t *new_files, const 
 			libvlc_media_add_option_(new_media, ":deinterlace=0");
 		} else {
 			libvlc_media_add_option_(new_media, ":avcodec-hw=none");
+		}
+
+		if (is_mxf) {
+			/* Broadcast MXF fast-start / low-latency playout options */
+			libvlc_media_add_option_(new_media, ":demux=avcodec");
+			libvlc_media_add_option_(new_media, ":avformat-format=mxf");
+			libvlc_media_add_option_(new_media, ":avformat-options={probesize=32768,analyzeduration=0}");
+			libvlc_media_add_option_(new_media, ":avcodec-fast");
+			libvlc_media_add_option_(new_media, ":file-caching=100");
+			libvlc_media_add_option_(new_media, ":live-caching=100");
+			libvlc_media_add_option_(new_media, ":sout-mux-caching=50");
+			libvlc_media_add_option_(new_media, ":clock-jitter=0");
+			libvlc_media_add_option_(new_media, ":clock-synchro=0");
+		} else if (!is_url) {
+			libvlc_media_add_option_(new_media, ":file-caching=150");
+			libvlc_media_add_option_(new_media, ":sout-mux-caching=50");
 		}
 
 		if (is_url) {

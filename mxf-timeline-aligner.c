@@ -3,7 +3,7 @@
 #include <string.h>
 
 #define DEFAULT_TIMEBASE_DEN 1000000000ULL /* Nanoseconds */
-#define DEFAULT_MAX_WAIT_SAMPLES 4800       /* 100ms at 48kHz */
+#define DEFAULT_MAX_WAIT_SAMPLES 2400       /* 50ms at 48kHz for snappy playout start */
 #define DEFAULT_DISCONTINUITY_THRES 1920    /* 40ms at 48kHz (~1 frame at 25fps) */
 #define SCRATCH_MAX_FRAMES 4096
 

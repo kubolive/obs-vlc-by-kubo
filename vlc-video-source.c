@@ -110,7 +110,7 @@ enum mxf_pairing_mode {
 	PAIR_MODE_MANUAL_3_4 = 4,
 };
 
-#define MAX_STREAM_OUTPUTS 4
+#define MAX_STREAM_OUTPUTS 16
 #define PTS_WATERMARK_DELAY_MS 5
 #define PTS_WATERMARK_DELAY_NS (PTS_WATERMARK_DELAY_MS * 1000000LL)
 #define MXF_STREAM_MAGIC 0x4D584653ULL /* "MXFS" */
@@ -983,8 +983,10 @@ static void *pairing_audio_worker_thread(void *param)
 				int total_active_streams = atomic_load(&c->pairing_session.active_streams);
 				uint64_t max_samples = 0;
 
-				for (int i = 0; i < total_active_streams && i < MAX_STREAM_OUTPUTS; i++) {
+				for (int i = 0; i < MAX_STREAM_OUTPUTS; i++) {
 					struct mxf_stream_ctx *ctx = &c->pairing_session.streams[i];
+					if (!atomic_load_explicit(&ctx->is_allocated, memory_order_acquire))
+						continue;
 					uint64_t samples = atomic_load_explicit(&ctx->total_samples_received, memory_order_relaxed);
 					uint64_t energy = atomic_load_explicit(&ctx->total_energy_accum, memory_order_relaxed);
 
@@ -1107,9 +1109,9 @@ static void *pairing_audio_worker_thread(void *param)
 			 atomic_load_explicit(&c->pairing_session.worker_running, memory_order_acquire));
 
 		/* Discard data from unused queues so they don't overflow */
-		int total_streams = atomic_load(&c->pairing_session.active_streams);
-		for (int i = 0; i < total_streams && i < MAX_STREAM_OUTPUTS; i++) {
-			if (i != slot_l && i != slot_r) {
+		for (int i = 0; i < MAX_STREAM_OUTPUTS; i++) {
+			if (i != slot_l && i != slot_r &&
+			    atomic_load_explicit(&c->pairing_session.streams[i].is_allocated, memory_order_acquire)) {
 				uint32_t unused_avail = spsc_ring_buffer_available_read(&c->pairing_session.stream_queues[i]);
 				if (unused_avail > 4800) {
 					spsc_ring_buffer_discard(&c->pairing_session.stream_queues[i], unused_avail);

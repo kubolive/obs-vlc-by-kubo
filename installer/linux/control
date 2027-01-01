@@ -1,5 +1,5 @@
 Package: obs-vlc-by-kubo
-Version: 1.0.2
+Version: 1.0.3
 Section: video
 Priority: optional
 Architecture: amd64

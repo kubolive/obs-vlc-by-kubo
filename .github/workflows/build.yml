@@ -223,7 +223,7 @@ jobs:
 
           pkgbuild --root pkg-root \
                    --identifier com.kubolive.obs-vlc \
-                   --version 1.0.2 \
+                   --version 1.0.3 \
                    --install-location "/" \
                    --scripts pkg-scripts \
                    component.pkg
